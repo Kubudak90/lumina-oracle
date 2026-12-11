@@ -5,6 +5,25 @@
 ### Note: The majority of contracts in this repo were never used in production, and are therefore out of scope for bug bounties. Exceptions are certain `/adapters` and `/chainlink` contracts.
 
 
+### Lighter EVM devnet (Lumina Finance): `contracts/lighter/`
+
+The Lumina deployment on the Lighter EVM devnet (chain 19529) does not use the Hyperliquid
+`SystemOracle` code below. It uses:
+
+- `LighterCorePriceSource` - USD price (8 decimals) from the index price of one Lighter Core perp
+  market, read live through the `READ_CORE` precompile (`LighterReadCore`, market info `0x0005`).
+  Decodes the devnet 1.3.0 response `abi.encode(bool found, bytes data)` with 13 fields; any other
+  shape reverts.
+- `FixedPriceSource` - constant $1.00 for USDC.
+- `LuminaPriceGuard` - Aave price oracle sentinel: blocks borrows when the keeper reference or the
+  Core index is stale or the two deviate; liquidations are always allowed.
+- `LighterDualOracle` - FraxLend dual oracle for the isolated pairs.
+
+Deploy: `scripts/deploy-lighter-oracles.js` (two phases, manifest from `lumina-monorepo`). Tests:
+`test/lighter/`.
+
+---
+
 LighterEVM oracle is used to read data from Hyperliquids System Oracle and serve it to LightLend contracts in Chainlink-compatible* format:
 
 ---

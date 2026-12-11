@@ -2,20 +2,53 @@
 pragma solidity 0.8.20;
 
 /// @notice Test-only stand-in for READ_CORE that answers market-info reads with a response of a
-/// configurable length (to test the 320-byte check). Etched at READ_CORE with hardhat_setCode.
+/// chosen shape (to test the response checks). Etched at READ_CORE with hardhat_setCode.
+///  - raw mode: `length` zero bytes, with a plausible index price in word 8 when it fits (the
+///    pre-1.1.0 unwrapped format is `raw 320`);
+///  - wrapped mode: `found`, then the word `offset`, then `bytes(dataLength)` padded to 32 bytes,
+///    with a plausible index price in payload word 8 when it fits (`wrapped true 0x40 416` is the
+///    documented devnet 1.3.0 response).
 contract MockReadCoreBadLength {
+    bool private _wrapped;
+    bool private _found;
+    uint256 private _offset;
     uint256 private _length;
 
     function configureResponseLength(uint256 length) external {
+        _wrapped = false;
         _length = length;
     }
 
+    function configureWrapped(bool found, uint256 offset, uint256 dataLength) external {
+        _wrapped = true;
+        _found = found;
+        _offset = offset;
+        _length = dataLength;
+    }
+
     fallback(bytes calldata) external returns (bytes memory ret) {
-        ret = new bytes(_length); // all-zero words decode to marketType 0 (perp), price 0
-        if (_length >= 320) {
-            // put a plausible non-zero index price in word 8 so only the length check can fail
+        if (!_wrapped) {
+            ret = new bytes(_length); // all-zero words decode to marketType 0 (perp), price 0
+            if (_length >= 288) {
+                assembly {
+                    mstore(add(ret, add(32, 256)), 300000)
+                }
+            }
+            return ret;
+        }
+        uint256 padded = ((_length + 31) / 32) * 32;
+        ret = new bytes(96 + padded);
+        bool found = _found;
+        uint256 offset = _offset;
+        uint256 length = _length;
+        assembly {
+            mstore(add(ret, 32), found)
+            mstore(add(ret, 64), offset)
+            mstore(add(ret, 96), length)
+        }
+        if (_length >= 288) {
             assembly {
-                mstore(add(ret, add(32, 256)), 300000)
+                mstore(add(ret, add(128, 256)), 300000) // payload word 8: indexPrice
             }
         }
     }
@@ -248,8 +281,11 @@ contract MockReadCoreCostly {
         uint256 start = gasleft();
         if (input.length == 4 && uint16(bytes2(input[0:2])) == 0x0005 && uint16(bytes2(input[2:4])) == 0) {
             bytes memory out = abi.encode(
-                uint8(0), uint32(1), uint32(5), uint32(20), uint32(5), uint64(1e6), uint64(1e6), uint32(50),
-                indexPrice, indexPrice
+                true,
+                abi.encode(
+                    uint8(0), uint32(1), uint32(5), uint32(20), uint32(5), uint64(1e6), uint64(1e6), uint32(50),
+                    indexPrice, indexPrice, uint32(1), int64(0), uint64(0)
+                )
             );
             // burn until ~READ_GAS has been used in this frame; running out of gas fails the read
             while (start - gasleft() < READ_GAS) {}

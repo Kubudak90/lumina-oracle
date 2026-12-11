@@ -57,25 +57,52 @@ describe("Lighter: LighterCorePriceSource", function () {
     await expect(source.getRoundData(1)).to.be.revertedWithCustomError(source, "NoRoundHistory");
   });
 
-  it("reverts on a failed read (unknown market) and burns only the stipend", async function () {
-    const { source, meter } = await loadFixture(fixture);
-    const unknown = await sourceFor(999);
-    await expect(unknown.latestAnswer()).to.be.revertedWithCustomError(unknown, "ReadCoreFailed").withArgs(999);
+  it("decodes the devnet 1.3.0 market info, including the fields added in 1.2.0", async function () {
+    const { core, source } = await loadFixture(fixture);
+    await core.setMarketExtras(0, 7, -12_345n, 1_797_000_000_000n);
+    const info = await source.marketInfo();
+    expect(info.marketType).to.equal(0n);
+    expect(info.baseAssetId).to.equal(1n);
+    expect(info.quoteAssetId).to.equal(5n);
+    expect(info.liquidationFee).to.equal(50n);
+    expect(info.indexPrice).to.equal(300_000n);
+    expect(info.markPrice).to.equal(310_000n);
+    expect(info.quoteMultiplier).to.equal(7n);
+    expect(info.fundingRatePrefixSum).to.equal(-12_345n);
+    expect(info.lastFundingRoundTimestamp).to.equal(1_797_000_000_000n);
+    expect(await source.latestAnswer()).to.equal(3000n * E8); // the new fields do not move the price
+  });
 
+  it("reverts with MarketNotFound on found = false (unknown market), without burning the stipend", async function () {
+    const { meter } = await loadFixture(fixture);
+    const unknown = await sourceFor(999);
+    await expect(unknown.latestAnswer()).to.be.revertedWithCustomError(unknown, "MarketNotFound").withArgs(999);
+    await expect(unknown.marketInfo()).to.be.revertedWithCustomError(unknown, "MarketNotFound").withArgs(999);
     const data = unknown.interface.encodeFunctionData("latestAnswer");
     const [ok, gasUsed] = await meter.measure(await unknown.getAddress(), data, { gasLimit: 5_000_000 });
     expect(ok).to.equal(false);
-    expect(gasUsed).to.be.gte(DEFAULT_STIPEND); // the failed read burned the stipend...
-    expect(gasUsed).to.be.lt(DEFAULT_STIPEND + 30_000n); // ...but not the caller's remaining gas
+    expect(gasUsed).to.be.lt(DEFAULT_STIPEND); // a not-found read succeeds: nothing is burned
+  });
 
+  it("reverts on a failed read and burns only the stipend", async function () {
+    const { source, meter } = await loadFixture(fixture);
+    const data = source.interface.encodeFunctionData("latestAnswer");
     const [okValid, gasValid] = await meter.measure(await source.getAddress(), data, { gasLimit: 5_000_000 });
     expect(okValid).to.equal(true);
     expect(gasValid).to.be.lt(DEFAULT_STIPEND);
 
+    // a failed READ_CORE read consumes all forwarded gas (INVALID opcode)
+    await network.provider.send("hardhat_setCode", [READ_CORE, "0xfe"]);
+    await expect(source.latestAnswer()).to.be.revertedWithCustomError(source, "ReadCoreFailed").withArgs(0);
+    const [ok, gasUsed] = await meter.measure(await source.getAddress(), data, { gasLimit: 5_000_000 });
+    expect(ok).to.equal(false);
+    expect(gasUsed).to.be.gte(DEFAULT_STIPEND); // the failed read burned the stipend...
+    expect(gasUsed).to.be.lt(DEFAULT_STIPEND + 30_000n); // ...but not the caller's remaining gas
+
     // a caller with a tight budget (below the stipend × 64/63) still gets control back to
     // handle the failure: 63/64 clipping leaves the source enough to revert cleanly
     for (const budget of [60_000, 120_000, 200_000]) {
-      const [okTight] = await meter.measure(await unknown.getAddress(), data, { gasLimit: budget });
+      const [okTight] = await meter.measure(await source.getAddress(), data, { gasLimit: budget });
       expect(okTight, `budget ${budget}`).to.equal(false);
     }
   });
@@ -86,17 +113,43 @@ describe("Lighter: LighterCorePriceSource", function () {
     await expect(source.latestAnswer()).to.be.revertedWithCustomError(source, "ReadCoreBadLength").withArgs(0, 0);
   });
 
-  it("reverts unless returndata is exactly 320 bytes", async function () {
+  it("rejects the pre-1.1.0 unwrapped 320-byte response and other raw lengths", async function () {
     const { source } = await loadFixture(fixture);
     const bad = await etchReadCore("contracts/lighter/test/LighterTestMocks.sol:MockReadCoreBadLength");
-    for (const length of [0, 32, 288, 319, 321, 352, 640]) {
+    for (const length of [0, 32, 288, 320, 416, 448, 511, 513, 640]) {
       await bad.configureResponseLength(length);
-      await expect(source.latestAnswer())
+      await expect(source.latestAnswer(), `raw ${length}`)
         .to.be.revertedWithCustomError(source, "ReadCoreBadLength")
         .withArgs(0, length);
     }
-    await bad.configureResponseLength(320); // positive control: same mock, right length
+  });
+
+  it("accepts only the documented wrapped encoding: offset 0x40, 416-byte payload", async function () {
+    const { source } = await loadFixture(fixture);
+    const bad = await etchReadCore("contracts/lighter/test/LighterTestMocks.sol:MockReadCoreBadLength");
+    // positive control: same mock, documented shape
+    await bad.configureWrapped(true, 0x40, 416);
     expect(await source.latestAnswer()).to.equal(3000n * E8);
+    // payload length off by any amount (a field added or dropped) fails closed
+    for (const dataLength of [0, 320, 384, 415, 417, 448, 512]) {
+      await bad.configureWrapped(true, 0x40, dataLength);
+      const total = 96 + Math.ceil(dataLength / 32) * 32;
+      await expect(source.latestAnswer(), `payload ${dataLength}`)
+        .to.be.revertedWithCustomError(source, "ReadCoreBadLength")
+        .withArgs(0, total);
+    }
+    // non-canonical offset
+    for (const offset of [0, 0x20, 0x60]) {
+      await bad.configureWrapped(true, offset, 416);
+      await expect(source.latestAnswer(), `offset ${offset}`)
+        .to.be.revertedWithCustomError(source, "ReadCoreBadLength")
+        .withArgs(0, 512);
+    }
+    // found = false, whatever follows
+    await bad.configureWrapped(false, 0x40, 0);
+    await expect(source.latestAnswer()).to.be.revertedWithCustomError(source, "MarketNotFound").withArgs(0);
+    await bad.configureWrapped(false, 0x40, 416);
+    await expect(source.latestAnswer()).to.be.revertedWithCustomError(source, "MarketNotFound").withArgs(0);
   });
 
   it("rejects non-perp markets by type: spot, and an unknown type with a non-zero price", async function () {

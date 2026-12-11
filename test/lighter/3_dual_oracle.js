@@ -125,8 +125,8 @@ describe("Lighter: LighterDualOracle", function () {
   it("reverts when a price source fails (no price, no fallback)", async function () {
     const { core, usdcWeth, wethUsdc, ethSource } = await loadFixture(fixture);
     await core.removeMarket(0);
-    await expect(usdcWeth.getPrices()).to.be.revertedWithCustomError(ethSource, "ReadCoreFailed");
-    await expect(wethUsdc.getPricesNormalized()).to.be.revertedWithCustomError(ethSource, "ReadCoreFailed");
+    await expect(usdcWeth.getPrices()).to.be.revertedWithCustomError(ethSource, "MarketNotFound");
+    await expect(wethUsdc.getPricesNormalized()).to.be.revertedWithCustomError(ethSource, "MarketNotFound");
   });
 
   it("rejects non-positive source answers and a rate that rounds to zero", async function () {
