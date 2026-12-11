@@ -22,10 +22,14 @@
 //   LUMINA_MANIFEST_LOADER  path to deployments/index.mjs (default: the monorepo submodule layout,
 //                           <monorepo>/contracts/oracle -> <monorepo>/deployments/index.mjs)
 //   LUMINA_ALLOW_DIRTY=true deploy from a checkout with uncommitted changes (local iteration only)
+//   LUMINA_SIGNER_SET       "live" (default) or "harness", resolved by the loader as the isolated
+//                           script does; the manifest is validated against it
 //
 // Signing: transactions are sent from `manifest.deployer` through the network's accounts. On the
 // local harness that is an unlocked anvil account (no key anywhere); the live deploy needs a
-// signer for the deployer key (S12).
+// signer for the deployer key (S12). Before any recovery action or transaction: the "harness"
+// signer set is refused unless web3_clientVersion starts with "anvil/" (rule F6), and the
+// provider's accounts (eth_accounts) must include manifest.deployer.
 //
 // Guard market 0: the guardian is the Safe from construction, so the deployer never holds guard
 // powers. `addMarket(0, ethPriceSource)` is guardian-only: one Safe transaction after phase
@@ -34,7 +38,10 @@
 // Crash recovery: before each deployment a write-ahead record goes into the deploy checkpoint
 // (LUMINA_DEPLOY_CHECKPOINT): commit, deployer nonce, init code hash, expected address. A run that
 // stopped between the transaction and the manifest write is adopted by the next run (or stopped
-// with a report if anything differs), never deployed twice.
+// with a report if anything differs), never deployed twice. While a deployer transaction is still
+// in the pool the record is kept and the run stops; a run that stopped after the manifest write
+// but before clearing the record is checked first (before any nonce reasoning) and accepted if the
+// entry and the recorded creation match (nothing is sent), else the run stops.
 // Idempotent: a contract whose manifest entry has code is checked against the manifest and reused;
 // a phase that deploys nothing leaves sourceCommits as recorded. A phase that deploys continues
 // only from the lumina-oracle commit the manifest records (or records HEAD when none is). Every
@@ -83,16 +90,19 @@ function git(args) {
 }
 
 class ManifestFile {
-  constructor(loader, file) {
+  constructor(loader, file, signerSet) {
     this.loader = loader;
     this.file = file;
+    this.signerSet = signerSet;
     this.data = JSON.parse(fs.readFileSync(file, "utf8"));
-    // Validate the file as it is (template or deployed) through the shared loader.
-    this.loader.loadManifest({ env: this.data.environment, path: file, strict: false });
+    // Validate the manifest as it is (template or deployed) through the shared loader: this parsed
+    // object, not a second read of the file, so the data checked against the signer set is the data
+    // the script deploys with.
+    this.loader.loadManifest({ env: this.data.environment, data: this.data, strict: false, signerSet });
   }
 
   save() {
-    this.loader.validateManifest(this.data, { strict: false });
+    this.loader.validateManifest(this.data, { strict: false, signerSet: this.signerSet });
     const tmp = `${this.file}.tmp-${process.pid}`;
     fs.writeFileSync(tmp, `${JSON.stringify(this.data, null, 2)}\n`);
     fs.renameSync(tmp, this.file);
@@ -134,8 +144,14 @@ function writeCheckpoint(data) {
  * A deployment that was sent but never recorded (the run stopped between the transaction and the
  * manifest write). Adopted only if the deployer's transaction at the recorded nonce is exactly the
  * planned creation (same init code hash, successful, at the expected address, with code) and the
- * deployer sent nothing else; otherwise the run stops with a recovery report. Nothing mined: the
- * record is dropped and the contract is deployed normally.
+ * deployer sent nothing else; otherwise the run stops with a recovery report. While a transaction
+ * of the deployer is still in the pool (`pending` != `latest` after the wait) the record is kept
+ * and the run stops: the creation may still be mined. Nothing mined and nothing in the pool (both
+ * nonces at the record's start nonce): the record is dropped and the contract is deployed normally.
+ * Already in the manifest (the run stopped between the manifest write and clearing the record):
+ * checked first, without any nonce reasoning; accepted only if the entry is this creation (the
+ * record's address, the code hash on chain, the recorded creation's receipt found, successful and
+ * at that address), then the record is cleared and nothing is sent. Never dropped as never mined.
  */
 async function resolvePending(m, adopt) {
   const cp = readCheckpoint();
@@ -146,6 +162,43 @@ async function resolvePending(m, adopt) {
   const head = git(["rev-parse", "HEAD"]);
   if (head !== p.commit) report(`lumina-oracle HEAD ${head} is not the commit ${p.commit} that sent it`);
   if (!eq(p.deployer, m.deployer)) report("the deployer differs from the manifest");
+  const clear = (message) => {
+    console.log(message);
+    delete cp.pending;
+    writeCheckpoint(cp);
+  };
+  // The recorded transaction (the record holds no hash): the deployer's transaction at the record's
+  // nonce, scanned from the record's start block. It must be the planned creation, with a receipt
+  // that is found and successful.
+  const recordedCreation = async () => {
+    let tx = null;
+    const latestBlock = await ethers.provider.getBlockNumber();
+    for (let n = p.startBlock; n <= latestBlock && !tx; n++) {
+      const block = await ethers.provider.getBlock(n, true);
+      tx = block.prefetchedTransactions.find((t) => eq(t.from, p.deployer) && t.nonce === p.startNonce) ?? null;
+    }
+    if (!tx) report(`no transaction of the deployer at nonce ${p.startNonce} since block ${p.startBlock}`);
+    const receipt = await ethers.provider.getTransactionReceipt(tx.hash);
+    if (!receipt) report(`no receipt for transaction ${tx.hash} at the planned nonce`);
+    if (receipt.status !== 1) report(`transaction ${tx.hash} at the planned nonce reverted`);
+    if (tx.to !== null || ethers.keccak256(tx.data) !== p.plan[0].dataHash) report(`transaction ${tx.hash} is not the planned ${p.name} creation`);
+    return { tx, receipt };
+  };
+
+  // Published (stopped between the manifest write and clearing the record, adopt()): verified before
+  // any nonce reasoning, so later transactions of the deployer do not block it and nonces back at
+  // the start nonce cannot drop it. Only the record is cleared; the manifest stays as written.
+  const entry = m.contracts[p.key];
+  if (entry.address) {
+    if (!eq(entry.address, p.creates[0])) report(`contracts.${p.key} is already set to ${entry.address}, the record created ${p.creates[0]}`);
+    const codehash = ethers.keccak256(await ethers.provider.getCode(entry.address));
+    if (!eq(codehash, entry.codehash)) report(`contracts.${p.key} ${entry.address}: code hash on chain ${codehash} != published ${entry.codehash}`);
+    const { tx, receipt } = await recordedCreation();
+    if (!eq(receipt.contractAddress, entry.address)) report(`${tx.hash} created ${receipt.contractAddress}, contracts.${p.key} is ${entry.address}`);
+    clear(`recovery: ${p.name} ${p.creates[0]} from ${tx.hash} (block ${receipt.blockNumber}) is already in the manifest; record cleared`);
+    return;
+  }
+
   for (let i = 0; i < 60; i++) {
     const [latest, pending] = await Promise.all([
       ethers.provider.getTransactionCount(p.deployer, "latest"),
@@ -154,28 +207,27 @@ async function resolvePending(m, adopt) {
     if (latest === pending) break;
     await new Promise((r) => setTimeout(r, 500));
   }
-  const nonce = await ethers.provider.getTransactionCount(p.deployer, "latest");
-  if (nonce === p.startNonce) {
-    console.log(`recovery: "${p.phase}" was never mined; record dropped`);
-    delete cp.pending;
-    writeCheckpoint(cp);
+  // Read both again: a transaction still in the pool may be the recorded creation, so deciding
+  // "never mined" from `latest` alone would deploy it a second time.
+  const [nonce, pendingNonce] = await Promise.all([
+    ethers.provider.getTransactionCount(p.deployer, "latest"),
+    ethers.provider.getTransactionCount(p.deployer, "pending"),
+  ]);
+  if (pendingNonce !== nonce) {
+    report(
+      `the deployer has ${pendingNonce - nonce} transaction(s) still in the pool after the wait (latest nonce ${nonce}, pending ${pendingNonce}); ` +
+        "the record is kept and nothing was sent: rerun once they are mined or dropped",
+    );
+  }
+  if (nonce === p.startNonce && pendingNonce === p.startNonce) {
+    clear(`recovery: "${p.phase}" was never mined; record dropped`);
     return;
   }
   if (nonce !== p.startNonce + 1) report(`the deployer sent ${nonce - p.startNonce} transaction(s) from nonce ${p.startNonce}, the record planned 1`);
-  let tx = null;
-  const head2 = await ethers.provider.getBlockNumber();
-  for (let n = p.startBlock; n <= head2 && !tx; n++) {
-    const block = await ethers.provider.getBlock(n, true);
-    tx = block.prefetchedTransactions.find((t) => eq(t.from, p.deployer) && t.nonce === p.startNonce) ?? null;
-  }
-  if (!tx) report(`no transaction of the deployer at nonce ${p.startNonce} since block ${p.startBlock}`);
-  const receipt = await ethers.provider.getTransactionReceipt(tx.hash);
-  if (receipt.status !== 1) report(`transaction ${tx.hash} at the planned nonce reverted`);
-  if (tx.to !== null || ethers.keccak256(tx.data) !== p.plan[0].dataHash) report(`transaction ${tx.hash} is not the planned ${p.name} creation`);
+  const { tx, receipt } = await recordedCreation();
   if (!eq(receipt.contractAddress, p.creates[0])) report(`${tx.hash} created ${receipt.contractAddress}, expected ${p.creates[0]}`);
   const code = await ethers.provider.getCode(p.creates[0]);
   if (code === "0x") report(`no code at ${p.creates[0]}`);
-  if (m.contracts[p.key].address) report(`contracts.${p.key} is already set (${m.contracts[p.key].address})`);
   console.log(`recovery: adopted ${p.name} ${p.creates[0]} from ${tx.hash} (block ${receipt.blockNumber})`);
   adopt(p.key, p.creates[0], code, receipt.blockNumber);
 }
@@ -186,13 +238,29 @@ async function main() {
   const manifestPath = process.env.LUMINA_MANIFEST;
   if (!manifestPath) fail("set LUMINA_MANIFEST to the manifest path");
   const loader = await loadLoader();
-  const mf = new ManifestFile(loader, path.resolve(manifestPath));
+  // The signer set (LUMINA_SIGNER_SET, default "live") as the isolated script resolves it; the
+  // manifest is loaded and every save validated against it.
+  const signerSet = loader.resolveSignerSet();
+  const mf = new ManifestFile(loader, path.resolve(manifestPath), signerSet);
   const m = mf.data;
 
   // ---- chain: from the manifest, refused on mismatch
   const network = await ethers.provider.getNetwork();
   if (BigInt(m.chainId) !== network.chainId) {
     fail(`manifest chainId ${m.chainId} != RPC chain ${network.chainId} (network ${hre.network.name})`);
+  }
+  // ---- signers (audit-fixes-v1 F6), before any recovery action or transaction: the harness set
+  // only on an anvil node, and the provider this script signs through must offer the manifest's
+  // deployer (it holds no key; a started-directly run never sends from another account).
+  if (signerSet === "harness") {
+    const clientVersion = await ethers.provider.send("web3_clientVersion", []);
+    if (!(typeof clientVersion === "string" && clientVersion.startsWith("anvil/"))) {
+      fail(`signer set "harness" is refused on non-anvil RPC (web3_clientVersion is ${JSON.stringify(clientVersion)}, expected prefix "anvil/")`);
+    }
+  }
+  const accounts = await ethers.provider.send("eth_accounts", []);
+  if (!Array.isArray(accounts) || !accounts.some((a) => eq(a, m.deployer))) {
+    fail(`the provider does not offer the manifest deployer ${m.deployer} (eth_accounts: ${Array.isArray(accounts) ? accounts.length : 0} other account(s)); refusing to deploy`);
   }
   console.log(`deploy-lighter-oracles (${phase}): ${m.environment} (chain ${m.chainId}), manifest ${mf.file}`);
 
