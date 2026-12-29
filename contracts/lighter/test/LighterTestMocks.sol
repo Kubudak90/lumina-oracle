@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.20;
 
-/// @notice Test-only stand-in for READ_CORE that answers market-info reads with a response of a
-/// configurable length (to test the 320-byte check). Etched at READ_CORE with hardhat_setCode.
+/// @notice Test-only stand-in for READ_CORE that answers market-info reads with a `found = true`
+/// envelope whose payload has a configurable length (to test the 416-byte payload check). Etched
+/// at READ_CORE with hardhat_setCode.
 contract MockReadCoreBadLength {
     uint256 private _length;
 
@@ -10,14 +11,15 @@ contract MockReadCoreBadLength {
         _length = length;
     }
 
-    fallback(bytes calldata) external returns (bytes memory ret) {
-        ret = new bytes(_length); // all-zero words decode to marketType 0 (perp), price 0
-        if (_length >= 320) {
+    fallback(bytes calldata) external returns (bytes memory) {
+        bytes memory payload = new bytes(_length); // all-zero words decode to marketType 0 (perp), price 0
+        if (_length >= 288) {
             // put a plausible non-zero index price in word 8 so only the length check can fail
             assembly {
-                mstore(add(ret, add(32, 256)), 300000)
+                mstore(add(payload, add(32, 256)), 300000)
             }
         }
+        return abi.encode(true, payload);
     }
 }
 
@@ -234,8 +236,9 @@ contract OracleGasProbe {
 
 /// @notice Test-only READ_CORE stand-in that charges ~20k gas per market-info read (the cost the
 /// Lighter docs give for the real precompile; `MockReadCore` costs a few thousand) and, like the real
-/// precompile, burns all forwarded gas on a failed read. Answers perp market 0 only, with a settable
-/// index price. Etched at READ_CORE with hardhat_setCode.
+/// precompile, burns all forwarded gas on a failed read (unknown selector or malformed input).
+/// Answers perp market 0 with a settable index price and unknown market ids with `(false, "")`.
+/// Etched at READ_CORE with hardhat_setCode.
 contract MockReadCoreCostly {
     uint256 internal constant READ_GAS = 20_000;
     uint64 public indexPrice;
@@ -246,15 +249,48 @@ contract MockReadCoreCostly {
 
     fallback(bytes calldata input) external returns (bytes memory) {
         uint256 start = gasleft();
-        if (input.length == 4 && uint16(bytes2(input[0:2])) == 0x0005 && uint16(bytes2(input[2:4])) == 0) {
-            bytes memory out = abi.encode(
-                uint8(0), uint32(1), uint32(5), uint32(20), uint32(5), uint64(1e6), uint64(1e6), uint32(50),
-                indexPrice, indexPrice
-            );
+        if (input.length == 4 && uint16(bytes2(input[0:2])) == 0x0005) {
+            bytes memory out;
+            if (uint16(bytes2(input[2:4])) == 0) {
+                out = abi.encode(
+                    true,
+                    abi.encode(
+                        uint8(0), uint32(1), uint32(5), uint32(20), uint32(5), uint64(1e6), uint64(1e6), uint32(50),
+                        indexPrice, indexPrice, uint32(1), int64(0), uint64(0)
+                    )
+                );
+            } else {
+                out = abi.encode(false, bytes(""));
+            }
             // burn until ~READ_GAS has been used in this frame; running out of gas fails the read
             while (start - gasleft() < READ_GAS) {}
             return out;
         }
+        assembly {
+            invalid()
+        }
+    }
+}
+
+/// @notice Test-only READ_CORE stand-in that returns arbitrary raw bytes configured by the test
+/// (used to replay recorded live precompile responses and malformed envelopes). Etched at
+/// READ_CORE with hardhat_setCode.
+contract MockReadCoreRaw {
+    bytes private _response;
+
+    function setResponse(bytes calldata response) external {
+        _response = response;
+    }
+
+    fallback(bytes calldata) external returns (bytes memory) {
+        return _response;
+    }
+}
+
+/// @notice Test-only READ_CORE stand-in that fails like the real precompile does (consumes all
+/// forwarded gas via `invalid()`, returning no data). Etched at READ_CORE with hardhat_setCode.
+contract MockReadCoreFailing {
+    fallback() external {
         assembly {
             invalid()
         }

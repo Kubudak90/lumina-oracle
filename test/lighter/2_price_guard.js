@@ -123,7 +123,11 @@ describe("Lighter: LuminaPriceGuard", function () {
       const { guard, core } = await loadFixture(guardedFixture);
       await core.removeMarket(0);
       await expectStatus(guard, Status.CORE_READ_FAILED, 0n);
-      await expect(guard.poke(0)).to.be.reverted;
+      await expect(guard.poke(0)).to.be.revertedWithCustomError(guard, "CoreReadFailed").withArgs(0);
+
+      await etchReadCore("contracts/lighter/test/LighterTestMocks.sol:MockReadCoreFailing");
+      await expectStatus(guard, Status.CORE_READ_FAILED, 0n);
+      await expect(guard.poke(0)).to.be.revertedWithCustomError(guard, "CoreReadFailed").withArgs(0);
     });
 
     it("treats a malformed or failing source answer as CORE_READ_FAILED, never reverting", async function () {

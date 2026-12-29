@@ -9,7 +9,8 @@ import {LighterReadCore} from "./LighterReadCore.sol";
 /// perp market, read live through the `READ_CORE` precompile.
 /// @dev Uses `indexPrice`, never `markPrice`: mark is derived from Lighter's own (thin) book.
 /// Every failure reverts; the source never returns 0. Freshness is not provable on-chain
-/// (no Core timestamp is exposed); `LuminaPriceGuard` bounds it instead.
+/// (the only Core timestamp exposed is `lastFundingRoundTimestamp`, the hourly funding round,
+/// which does not prove price freshness); `LuminaPriceGuard` bounds it instead.
 contract LighterCorePriceSource is LighterPriceSourceBase {
     uint256 public constant MIN_READ_GAS_STIPEND = 25_000;
     uint256 public constant MAX_READ_GAS_STIPEND = 1_000_000;
@@ -60,7 +61,8 @@ contract LighterCorePriceSource is LighterPriceSourceBase {
         return _description;
     }
 
-    /// @notice Raw decoded market info (no type, price or bounds checks). Reverts if the read fails.
+    /// @notice Raw decoded market info (no type, price or bounds checks). Reverts if the market is
+    /// not found or the read fails.
     function marketInfo() external view returns (LighterReadCore.MarketInfo memory) {
         return LighterReadCore.readMarket(MARKET_ID, READ_GAS_STIPEND);
     }
